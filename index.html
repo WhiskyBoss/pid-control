@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PID 控制倒單擺 PID Control</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#101722;color:#e8eef6}
+header{padding:14px 16px 6px}h1{margin:0;font-size:1.45rem}.sub{color:#9fb3c8;margin:4px 0 0;font-size:.9rem}
+main{max-width:900px;margin:0 auto;padding:10px 12px 24px}
+.panel{background:#182636;border:1px solid #2a415c;border-radius:12px;padding:12px;margin:10px 0}
+canvas{width:100%;height:auto;display:block;background:#0a1220;border-radius:10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+button{background:#24425f;color:#fff;border:1px solid #3a5f83;border-radius:9px;padding:10px 14px;font-size:.98rem;cursor:pointer;min-height:44px}
+button.on{background:#e8862e;border-color:#ffb066;color:#1c1206;font-weight:700}
+button.primary{background:#2e9e5b;border-color:#57c785;font-weight:700}
+label{display:block;font-size:.92rem;color:#c6d4e4;margin:10px 0 2px}
+input[type=range]{width:100%;min-height:36px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px}
+.stat{background:#101c2b;border-radius:9px;padding:9px}.stat b{display:block;font-size:1.05rem}.stat span{color:#9fb3c8;font-size:.8rem}
+#status{font-weight:800;min-height:1.4em}.bad{color:#ff7b72}.ok{color:#5ee08a}
+.legend{font-size:.87rem;color:#c6d4e4;line-height:1.65}
+footer{color:#8499ae;font-size:.8rem;padding:14px 16px 28px;max-width:900px;margin:0 auto;line-height:1.6}
+h2{margin:4px 0 8px;font-size:1.05rem}
+</style>
+</head>
+<body>
+<header><h1>🎛️ PID 控制倒單擺</h1><p class="sub">調整 Kp／Ki／Kd，讓小車把倒立的擺桿穩住——推它一把，看控制器能不能救回來。</p></header>
+<main>
+<div class="panel">
+<canvas id="cv" width="820" height="340" aria-label="倒單擺畫面"></canvas>
+<div id="status" role="status">穩定預設載入中…</div>
+<div class="row">
+<button id="runBtn" class="primary">▶️ 開始／暫停</button>
+<button id="resetBtn">↺ 重置</button>
+<button id="pushLBtn">👈 推左</button><button id="pushRBtn">推右 👉</button>
+<button id="modeBtn">模式：自動 PID</button>
+</div>
+<div class="row" id="presetRow">
+<button data-preset="stable">✅ 穩定預設</button>
+<button data-preset="oscillating">〰️ 震盪預設</button>
+<button data-preset="unstable">💥 不穩定預設</button>
+</div>
+<div class="row" id="manualRow" style="display:none">
+<button id="leftBtn">⬅️ 左推小車</button><button id="rightBtn">右推小車 ➡️</button>
+<span class="legend">手動模式：按住按鈕或方向鍵施力。</span>
+</div>
+</div>
+<div class="panel">
+<label>比例 Kp <b id="kpVal"></b>（角度越大、推力越強）</label>
+<input type="range" id="kp" min="0" max="120" step="1" value="62">
+<label>積分 Ki <b id="kiVal"></b>（消除長期偏差，太高易震盪）</label>
+<input type="range" id="ki" min="0" max="40" step="0.5" value="4">
+<label>微分 Kd <b id="kdVal"></b>（依角速度煞車、抑制震盪）</label>
+<input type="range" id="kd" min="0" max="40" step="0.5" value="15">
+<div class="stats" style="margin-top:10px">
+<div class="stat"><span>存活時間（分數）</span><b id="timeOut">0.0 s</b></div>
+<div class="stat"><span>最佳紀錄</span><b id="bestOut">0.0 s</b></div>
+<div class="stat"><span>擺角 θ</span><b id="thetaOut">—</b></div>
+<div class="stat"><span>小車位置 x</span><b id="xOut">—</b></div>
+<div class="stat"><span>控制力 F</span><b id="forceOut">—</b></div>
+</div>
+<p class="legend">物理：小車質量 1 kg、擺錘 0.1 kg、擺長 0.5 m。PID 以擺角誤差為主，另加少量位置回正項避免小車漂出軌道（±2.4 m）；擺角超過約 34° 或衝出軌道即倒下。積分項有 anti-windup 限幅，推力上限 ±30 N。</p>
+</div>
+<div class="panel"><h2>角度（橘）與位置（藍）歷史</h2>
+<canvas id="chart" width="820" height="200" aria-label="角度與位置圖表"></canvas></div>
+</main>
+<footer>免責聲明：本網站為非營利教育用途的控制理論模擬，採用簡化 cart-pole 模型（無摩擦、剛性擺桿），增益數值僅供教學體驗，不代表任何真實系統的控制參數，切勿用於實際設備控制。所有運算皆在本機瀏覽器進行，最佳紀錄僅存於本機。</footer>
+<script>
+(function(){
+"use strict";
+var P={M:1,m:0.1,l:0.5,g:9.81,track:2.4,maxAngle:0.6,maxForce:30};
+var PRESETS={
+ stable:{kp:62,ki:4,kd:15,label:"穩定"},
+ oscillating:{kp:55,ki:10,kd:3,label:"震盪"},
+ unstable:{kp:10,ki:0,kd:0.5,label:"不穩定"}
+};
+var state={x:0,v:0,theta:0.12,omega:0,integral:0,time:0,force:0,
+ gains:{kp:62,ki:4,kd:15},mode:"auto",running:false,fallen:false,
+ manualForce:0,best:0,history:[],pushCount:0};
+try{state.best=parseFloat(localStorage.getItem("pid-best"))||0;}catch(e){}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+// cart-pole derivatives; theta measured from upright, positive = leaning right
+function derivatives(s,F){
+ var sin=Math.sin(s.theta),cos=Math.cos(s.theta);
+ var temp=(F+P.m*P.l*s.omega*s.omega*sin)/(P.M+P.m);
+ var thetaAcc=(P.g*sin-cos*temp)/(P.l*(4/3-P.m*cos*cos/(P.M+P.m)));
+ var xAcc=temp-P.m*P.l*thetaAcc*cos/(P.M+P.m);
+ return {dx:s.v,dv:xAcc,dtheta:s.omega,domega:thetaAcc};
+}
+function pidForce(s,gains,dt){
+ // angle PID + gentle position feedback (signs verified against dynamics)
+ var err=s.theta;
+ var integral=clamp(s.integral+err*(dt||0),-1.5,1.5);
+ var F=gains.kp*err+gains.ki*integral+gains.kd*s.omega
+      +2.2*s.x+3.2*s.v;
+ return {force:clamp(F,-P.maxForce,P.maxForce),integral:integral};
+}
+function step(dt){
+ if(state.fallen)return state;
+ dt=dt||1/240;
+ var F;
+ if(state.mode==="manual"){F=clamp(state.manualForce,-P.maxForce,P.maxForce);}
+ else{var r=pidForce(state,state.gains,dt);F=r.force;state.integral=r.integral;}
+ state.force=F;
+ // RK4 integration
+ var s={x:state.x,v:state.v,theta:state.theta,omega:state.omega};
+ function add(s,k,h){return {x:s.x+k.dx*h,v:s.v+k.dv*h,theta:s.theta+k.dtheta*h,omega:s.omega+k.domega*h};}
+ var k1=derivatives(s,F),k2=derivatives(add(s,k1,dt/2),F),
+     k3=derivatives(add(s,k2,dt/2),F),k4=derivatives(add(s,k3,dt),F);
+ state.x+=dt/6*(k1.dx+2*k2.dx+2*k3.dx+k4.dx);
+ state.v+=dt/6*(k1.dv+2*k2.dv+2*k3.dv+k4.dv);
+ state.theta+=dt/6*(k1.dtheta+2*k2.dtheta+2*k3.dtheta+k4.dtheta);
+ state.omega+=dt/6*(k1.domega+2*k2.domega+2*k3.domega+k4.domega);
+ state.time+=dt;
+ if(state.history.length===0||state.time-state.history[state.history.length-1].t>=0.05){
+   state.history.push({t:state.time,theta:state.theta,x:state.x});
+   if(state.history.length>600)state.history.shift();
+ }
+ if(Math.abs(state.theta)>P.maxAngle||Math.abs(state.x)>P.track){
+   state.fallen=true;state.running=false;
+   if(state.time>state.best){state.best=state.time;
+     try{localStorage.setItem("pid-best",String(state.best));}catch(e){}}
+ }
+ return state;
+}
+function simulate(seconds,dt){
+ dt=dt||1/240;var steps=Math.round(seconds/dt);
+ for(var i=0;i<steps&&!state.fallen;i++)step(dt);
+ refresh();
+ return {survived:!state.fallen,time:state.time,theta:state.theta,x:state.x,
+   maxAbsTheta:state.history.reduce(function(m,h){return Math.max(m,Math.abs(h.theta));},0)};
+}
+function reset(theta0){
+ state.x=0;state.v=0;state.theta=(theta0==null?0.12:theta0);state.omega=0;
+ state.integral=0;state.time=0;state.force=0;state.fallen=false;
+ state.history=[];state.manualForce=0;refresh();return state;
+}
+function setGains(g){Object.assign(state.gains,g||{});
+ ["kp","ki","kd"].forEach(function(k){var el=document.getElementById(k);
+   if(el)el.value=state.gains[k];});
+ refresh();return state.gains;}
+function applyPreset(name){
+ var p=PRESETS[name];if(!p)return null;
+ setGains({kp:p.kp,ki:p.ki,kd:p.kd});reset(0.12);
+ document.querySelectorAll("#presetRow button").forEach(function(b){
+   b.className=b.getAttribute("data-preset")===name?"on":"";});
+ setStatus("已套用「"+p.label+"」預設 Kp="+p.kp+" Ki="+p.ki+" Kd="+p.kd+"，按開始觀察。","");
+ return p;
+}
+function push(dir){ // disturbance impulse on pole angular velocity
+ var d=(dir==null?(state.pushCount%2? -1:1):Math.sign(dir)||1);
+ state.omega+=d*1.6;state.pushCount++;
+ if(state.fallen)reset(0.12);
+ refresh();return state.omega;
+}
+function setMode(m){state.mode=(m==="manual")?"manual":"auto";
+ var b=document.getElementById("modeBtn");
+ if(b)b.textContent="模式："+(state.mode==="auto"?"自動 PID":"手動");
+ var mr=document.getElementById("manualRow");
+ if(mr)mr.style.display=state.mode==="manual"?"flex":"none";
+ refresh();return state.mode;}
+// ---- drawing ----
+function ctxOf(id){var c=document.getElementById(id);if(!c)return null;
+ try{return c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+var ctx=ctxOf("cv"),chartCtx=ctxOf("chart");
+function draw(){
+ if(!ctx)return;var W=820,H=340,groundY=270,scaleX=W/2/(P.track+0.5);
+ ctx.clearRect(0,0,W,H);
+ ctx.strokeStyle="#3a5f83";ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(W/2-P.track*scaleX,groundY);ctx.lineTo(W/2+P.track*scaleX,groundY);ctx.stroke();
+ ctx.fillStyle="#ff7b72";
+ [W/2-P.track*scaleX,W/2+P.track*scaleX].forEach(function(x){ctx.fillRect(x-3,groundY-34,6,34);});
+ var cx=W/2+state.x*scaleX,cy=groundY-22;
+ // pole
+ var poleLen=170,px=cx+Math.sin(state.theta)*poleLen,py=cy-Math.cos(state.theta)*poleLen;
+ ctx.strokeStyle="#ffb02e";ctx.lineWidth=7;ctx.lineCap="round";
+ ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(px,py);ctx.stroke();
+ ctx.fillStyle="#ffd94d";ctx.beginPath();ctx.arc(px,py,15,0,7);ctx.fill();
+ // cart
+ ctx.fillStyle="#4da3ff";ctx.fillRect(cx-42,cy-16,84,32);
+ ctx.fillStyle="#222";[-26,26].forEach(function(o){
+   ctx.beginPath();ctx.arc(cx+o,groundY-6,10,0,7);ctx.fill();});
+ // force arrow
+ if(Math.abs(state.force)>0.5){var dir=Math.sign(state.force),len=Math.min(90,Math.abs(state.force)*3);
+   ctx.strokeStyle="#5ee08a";ctx.lineWidth=4;ctx.beginPath();
+   ctx.moveTo(cx,cy-34);ctx.lineTo(cx+dir*len,cy-34);ctx.stroke();
+   ctx.beginPath();ctx.moveTo(cx+dir*len,cy-34);
+   ctx.lineTo(cx+dir*(len-12),cy-41);ctx.lineTo(cx+dir*(len-12),cy-27);ctx.closePath();
+   ctx.fillStyle="#5ee08a";ctx.fill();}
+ ctx.fillStyle="#9fb3c8";ctx.font="14px sans-serif";
+ ctx.fillText("θ="+(state.theta*180/Math.PI).toFixed(1)+"°  x="+state.x.toFixed(2)+" m  F="+state.force.toFixed(1)+" N",14,24);
+}
+function drawChart(){
+ if(!chartCtx)return;var W=820,H=200,mid=H/2;
+ chartCtx.clearRect(0,0,W,H);
+ chartCtx.strokeStyle="#29435f";chartCtx.beginPath();
+ chartCtx.moveTo(0,mid);chartCtx.lineTo(W,mid);chartCtx.stroke();
+ var h=state.history;if(h.length<2)return;
+ function plot(key,scale,color){chartCtx.strokeStyle=color;chartCtx.lineWidth=2;
+   chartCtx.beginPath();
+   h.forEach(function(p,i){var x=i/(599)*W,y=mid-p[key]*scale;
+     y=Math.max(2,Math.min(H-2,y));
+     if(i===0)chartCtx.moveTo(x,y);else chartCtx.lineTo(x,y);});
+   chartCtx.stroke();}
+ plot("theta",130,"#ffb02e");plot("x",34,"#4da3ff");
+ chartCtx.fillStyle="#ffb02e";chartCtx.font="13px sans-serif";chartCtx.fillText("θ 角度",10,18);
+ chartCtx.fillStyle="#4da3ff";chartCtx.fillText("x 位置",70,18);
+}
+function setStatus(t,cls){var el=document.getElementById("status");
+ if(el){el.textContent=t;el.className=cls||"";}}
+function refresh(){
+ document.getElementById("kpVal").textContent=state.gains.kp;
+ document.getElementById("kiVal").textContent=state.gains.ki;
+ document.getElementById("kdVal").textContent=state.gains.kd;
+ document.getElementById("timeOut").textContent=state.time.toFixed(1)+" s";
+ document.getElementById("bestOut").textContent=state.best.toFixed(1)+" s";
+ document.getElementById("thetaOut").textContent=(state.theta*180/Math.PI).toFixed(1)+"°";
+ document.getElementById("xOut").textContent=state.x.toFixed(2)+" m";
+ document.getElementById("forceOut").textContent=state.force.toFixed(1)+" N";
+ if(state.fallen)setStatus("💥 倒下了！存活 "+state.time.toFixed(1)+" 秒。調整增益或換預設再試。","bad");
+ else if(state.running)setStatus("🟢 控制中…存活 "+state.time.toFixed(1)+" 秒，推它一把試試！","ok");
+ draw();drawChart();
+}
+// ---- UI ----
+var raf=null,lastTs=null;
+function loop(ts){
+ if(!state.running)return;
+ if(lastTs==null)lastTs=ts;
+ var elapsed=Math.min(0.05,(ts-lastTs)/1000);lastTs=ts;
+ var steps=Math.max(1,Math.round(elapsed*240));
+ for(var i=0;i<steps&&!state.fallen;i++)step(1/240);
+ refresh();
+ if(state.running)raf=requestAnimationFrame(loop);
+}
+document.getElementById("runBtn").addEventListener("click",function(){
+ if(state.fallen)reset(0.12);
+ state.running=!state.running;lastTs=null;
+ if(state.running)raf=requestAnimationFrame(loop);
+ else if(raf)cancelAnimationFrame(raf);
+ refresh();
+});
+document.getElementById("resetBtn").addEventListener("click",function(){
+ state.running=false;if(raf)cancelAnimationFrame(raf);reset(0.12);
+ setStatus("已重置，初始擺角約 7°。","");});
+document.getElementById("pushLBtn").addEventListener("click",function(){push(-1);});
+document.getElementById("pushRBtn").addEventListener("click",function(){push(1);});
+document.getElementById("modeBtn").addEventListener("click",function(){
+ setMode(state.mode==="auto"?"manual":"auto");});
+document.querySelectorAll("#presetRow button").forEach(function(b){
+ b.addEventListener("click",function(){applyPreset(b.getAttribute("data-preset"));});});
+["kp","ki","kd"].forEach(function(k){
+ document.getElementById(k).addEventListener("input",function(e){
+   state.gains[k]=parseFloat(e.target.value);refresh();});});
+function hold(id,force){var el=document.getElementById(id);
+ el.addEventListener("pointerdown",function(){state.manualForce=force;});
+ ["pointerup","pointerleave"].forEach(function(ev){
+   el.addEventListener(ev,function(){if(state.manualForce===force)state.manualForce=0;});});}
+hold("leftBtn",-22);hold("rightBtn",22);
+document.addEventListener("keydown",function(e){
+ if(state.mode!=="manual")return;
+ if(e.key==="ArrowLeft")state.manualForce=-22;
+ if(e.key==="ArrowRight")state.manualForce=22;});
+document.addEventListener("keyup",function(e){
+ if(e.key==="ArrowLeft"||e.key==="ArrowRight")state.manualForce=0;});
+applyPreset("stable");
+window.__app={state:state,PRESETS:PRESETS,P:P,derivatives:derivatives,
+ pidForce:pidForce,step:step,simulate:simulate,reset:reset,setGains:setGains,
+ applyPreset:applyPreset,push:push,setMode:setMode,refresh:refresh};
+})();
+</script>
+</body>
+</html>
